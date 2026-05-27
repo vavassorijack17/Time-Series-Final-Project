@@ -1,0 +1,780 @@
+---
+title: "Final Project – Course 20236"
+author: "Group 11 – Alberto Agugini, Filippo Arnaboldi, Corrado Carniato, Giacomo Vavassori"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    number_sections: true
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{caption}
+  - \captionsetup[figure]{labelfont=bf,font=small}
+  - \captionsetup[table]{labelfont=bf,font=small}
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  results = "asis",
+  fig.align = "center",
+  fig.width = 7.2,
+  fig.height = 4.4,
+  out.width = "88%",
+  dpi = 300,
+  dev = "png"
+)
+
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  knitr::opts_knit$set(root.dir = dirname(rstudioapi::getActiveDocumentContext()$path))
+}
+
+library(tidyverse)
+library(lubridate)
+library(forecast)
+library(dlm)
+library(knitr)
+library(kableExtra)
+library(gridExtra)
+library(scales)
+library(depmixS4)
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(
+      plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+      plot.subtitle = element_text(size = 10, hjust = 0.5),
+      axis.title = element_text(face = "bold"),
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom",
+      legend.title = element_blank(),
+      plot.caption = element_text(size = 8, hjust = 0)
+    )
+)
+```
+
+# Research question - first part
+
+This part of the project studies if the GISTEMP temperature-anomaly time series documents global warming and if a smooth latent-trend model is more appropriate than a discrete-state one. We first decompose the monthly anomaly series to isolate trend, seasonal, and noise components. We then estimate DLMs for the time series in order to assess whether the long-run evolution of temperature anomalies is best described by a gradually evolving latent level, a latent trend, or a more complex seasonal state-space model.
+
+# Data acquisition and exploration
+
+The original dataset reports monthly Northern Hemisphere temperature anomalies from 1880 onwards. Given that monthly observations are the units of interest, we extract the twelve monthly values for each year and transform them into a proper monthly time-series object.
+
+```{r data-import}
+gistemp_raw <- read.csv(
+  "gistemp.csv",
+  skip = 1,
+  na.strings = "***",
+  check.names = FALSE
+)
+
+gistemp_monthly <- gistemp_raw[, c("Year", month.abb)]
+
+monthly_matrix <- as.matrix(gistemp_monthly[, -1])
+gistemp_vec <- as.numeric(t(monthly_matrix))
+
+gistemp_ts <- ts(
+  gistemp_vec,
+  start = c(gistemp_monthly$Year[1], 1),
+  frequency = 12
+)
+
+dates <- seq(
+  as.Date(paste0(start(gistemp_ts)[1], "-01-01")),
+  by = "month",
+  length.out = length(gistemp_ts)
+)
+
+gistemp_df <- tibble(
+  date = dates,
+  anomaly = as.numeric(gistemp_ts),
+  year = year(date),
+  month = month(date, label = TRUE, abbr = TRUE)
+)
+```
+
+Figure 1 plots the monthly anomalies time series. The main feature we observe is the strong upward long-run movement, particularly from the late twentieth century onward. This is already indicating a persistent warming pattern. At the same time, short-run fluctuations remain significant, which motivates a deeper analysis through decomposition.
+
+```{r raw-series-plot, fig.cap="Monthly Northern Hemisphere temperature anomalies."}
+ggplot(gistemp_df, aes(x = date, y = anomaly)) +
+  geom_line(linewidth = 0.3, color = "black") +
+  labs(
+    title = "Monthly temperature anomalies",
+    x = "Time",
+    y = "Temperature anomaly"
+  )
+```
+
+## Time series decomposition
+
+In order to better explore the series, we employ mainly an additive decomposition. This choice is supported by the approximately stable variance of the series and by the fact that the seasonal component is small and stable relative to the long-run trend. We use STL decomposition as the main method, since it provides a more flexible way to separate trend, seasonality, and noisy variation.
+
+```{r decomposition-objects-and-plots}
+stl_fit <- stl(gistemp_ts, s.window = "periodic", robust = TRUE)
+
+trend_component <- stl_fit$time.series[, "trend"]
+seasonal_component <- stl_fit$time.series[, "seasonal"]
+remainder_component <- stl_fit$time.series[, "remainder"]
+
+gistemp_deseas <- gistemp_ts - seasonal_component
+
+dec_df <- tibble(
+  date = dates,
+  observed = as.numeric(gistemp_ts),
+  trend = as.numeric(trend_component),
+  seasonal = as.numeric(seasonal_component),
+  remainder = as.numeric(remainder_component),
+  deseasonalized = as.numeric(gistemp_deseas)
+)
+
+p1 <- ggplot(dec_df, aes(date, observed)) +
+  geom_line(linewidth = 0.3) +
+  labs(title = "Observed series", x = NULL, y = "Anomaly")
+
+p2 <- ggplot(dec_df, aes(date, trend)) +
+  geom_line(linewidth = 0.4) +
+  labs(title = "Trend component", x = NULL, y = "Trend")
+
+p3 <- ggplot(dec_df, aes(date, seasonal)) +
+  geom_line(linewidth = 0.3) +
+  labs(title = "Seasonal component", x = NULL, y = "Seasonal")
+
+p4 <- ggplot(dec_df, aes(date, remainder)) +
+  geom_line(linewidth = 0.3) +
+  labs(title = "Irregular component", x = "Time", y = "Remainder")
+
+grid.arrange(p1, p2, p3, p4, ncol = 1)
+
+```
+
+The decomposition shows three main results. First, the trend component displays a persistent upward movement and a visible acceleration from approximately the 1980s onward. Second, the seasonal component is systematic but small when compared with the trend scale. Third, the irregular or noisy component fluctuates around zero and does not exhibit a clear long-run pattern.
+
+```{r avg-seasonality, fig.cap="Average monthly seasonal effect from the STL decomposition."}
+seasonality_by_month <- dec_df %>%
+  mutate(month = month(date, label = TRUE, abbr = TRUE)) %>%
+  group_by(month) %>%
+  summarise(mean_seasonal = mean(seasonal, na.rm = TRUE), .groups = "drop")
+
+ggplot(seasonality_by_month, aes(x = month, y = mean_seasonal, group = 1)) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1.8) +
+  labs(
+    title = "Average monthly seasonal effect",
+    x = "Month",
+    y = "Seasonal effect"
+  )
+```
+
+The average monthly seasonal effects are stable and small in magnitude, broadly ranging between approximately -0.04 and +0.04. Therefore, seasonality is present but negligible with respect to the long-run warming trend. This supports the use of the deseasonalized series (plotted here below) in the subsequent main analyses of the first part.
+
+```{r deseason-plot, fig.cap="Deseasonalized monthly temperature anomalies."}
+ggplot(dec_df, aes(date, deseasonalized)) +
+  geom_line(linewidth = 0.3, color = "black") +
+  labs(
+    title = "Deseasonalized monthly temperature anomalies",
+    x = "Time",
+    y = "Deseasonalized anomaly"
+  )
+```
+
+# Do the data document Global Warming?
+
+## HMM Analysis
+
+We decided to adopt a Gaussain HMM with state dependent linear trend since we thought that this is the best fitting model for capturing the direction of temperature changes, given how we had identified better performances in the assignment. 
+We use the following specification: 
+\[
+Y_t = \mu_{S_t} + \beta_{S_t} t + \epsilon_t,
+\qquad
+\epsilon_t \mid S_t \sim N(0,\sigma_{S_t}^2)
+\]
+
+\[
+P(S_t = j \mid S_{t-1} = i) = p_{ij}
+\]
+
+
+## Gaussian HMM with state-dependent linear trend
+
+```{r, results='asis'}
+results <- data.frame(states = integer(), AIC = numeric(), BIC = numeric())
+
+deseas_num <- as.numeric(gistemp_deseas)
+t_index <- seq_along(deseas_num)
+df <- data.frame(y = deseas_num, t = t_index)
+
+for (k in 1:10) {
+  model <- depmix(y ~ t, data = df,
+                  nstates = k, family = gaussian())
+  
+  fit_model <- fit(model, verbose = FALSE)
+  
+  results <- rbind(results,
+                   data.frame(states = k,
+                              AIC = AIC(fit_model),
+                              BIC = BIC(fit_model)))
+}
+print(results)
+```
+
+The lowest BIC value is attained with 5 states.
+Visual inspection suggests 3 states NOT 5:
+- State 1 From 1880-1940 is the low level, relatively stable, slow warming and low variance;
+- State 2 From 1940-1980 is the transition period with moderate level, slight fluctuation around 0; 
+- State 3 From 1980-present shows accelerating upward trend with higher level and higher variance.
+
+```{r, results='asis'}
+deseas_num <- as.numeric(gistemp_deseas)
+t_index <- seq_along(deseas_num)
+df <- data.frame(y = deseas_num, t = t_index)
+
+model5 <- depmix(y ~ t, data = df, nstates = 5, family = gaussian())
+fit_model5 <- fit(model5)
+summary(fit_model5)
+estStates5 <- posterior(fit_model5)
+fit_model5
+```
+
+
+```{r}
+estStates3 <- posterior(fit_model3)
+
+# Extract state coefficients (intercept + slope) from the fitted model
+get_state_mean <- function(j) {
+  coefs <- fit_model3@response[[j]][[1]]@parameters$coefficients
+  coefs[1] + coefs[2] * t_index  # alpha_j + beta_j * t
+}
+
+# Compute state-specific linear means over time
+state_means_matrix <- sapply(1:3, get_state_mean)  # T x 3 matrix
+
+# For each time point, pick the mean of the decoded state
+estimated_mean_ts <- sapply(1:length(t_index), function(i) {
+  state_means_matrix[i, estStates3$state[i]]
+})
+
+# Plot
+time_numeric <- as.numeric(time(gistemp_deseas))
+
+plot(time_numeric, as.numeric(gistemp_deseas),
+     type = "l", col = "grey60",
+     xlab = "Year", ylab = "Temperature Anomaly",
+     main = "Observations with Estimated State Means")
+
+lines(time_numeric, estimated_mean_ts,
+      col = "red", lwd = 2)
+
+# Add state-specific trend lines
+colors <- c("blue", "darkgreen", "darkorange")
+
+for (j in 1:3) {
+  lines(time_numeric, state_means_matrix[, j],
+        col = colors[j], lty = 2, lwd = 1)
+}
+
+legend("topleft",
+       legend = paste("State", 1:3),
+       col = colors, lty = 2, lwd = 1, cex=0.4)
+```
+\noindent
+The decoding results show that the Gaussian Hidden Markov Model is able to identify different latent regimes in the temperature dynamics, capturing periods characterized by distinct trends and volatility levels. In particular, the state-dependent linear trends allow the model to distinguish phases of stronger warming from more stable periods.
+
+However, some limitations should be highlighted. First, the number of hidden states must be chosen exogenously, and different specifications may lead to different interpretations of the regimes. Second, HMMs assume that transitions depend only on the previous state (Markov property), which may oversimplify long-run climate dynamics. Moreover, the Gaussian assumption may not fully capture extreme observations or structural breaks in the series. Finally, decoded states are latent constructs and therefore their interpretation may not always correspond to clearly identifiable climatic phenomena.
+
+
+
+Including a linear trend substantially improves both fit and interpretability.
+If we take BIC and AIC as measures of fit, then we see how the second model, including a linear trend, displays lower AIC and BIC aross all 10 types of models we tested. The linear trend model achieves a much lower BIC at its optimum (-626.5 vs -398.3), indicating substantially better fit even after penalising for additional parameters. Moreover, the linear trend model has lower AIC and BIC than the level model throughout every equivalent number of states, confirming it fits the data better than the State-dependent level model.
+In State-dependent level model, the States only differ in their level, not their dynamics, consequently the fitted lines cannot capture any trend, as they are flat. On the other hand, in the  State-dependent linear trend model, each State has its own slope and intercept. In the linear trend model, States are clearly differentiated by their different warming rates, not just by different levels.
+The fitted trend lines are diagonal and capture the long-run warming trajectory of the dataset.
+The red line representing the HMM's fitted values i.e. the model's best estimate of the mean temperature anomaly at each point in time tracks the upward trend of the data closely throughout the whole time horizon. The linear trend model correctly attributes the long-run increase to different warming rates across regimes rather than jumps between constant levels. Thus the linear trend outperforms the level model also with regard to interpretability.
+
+
+
+## DLM Analysis
+
+Our previous HMM analysis suggested that a discrete-state representation can approximate the data, but only by forcing a smooth climate process into discrete regime changes. This is useful as a benchmark, but less appropriate for the global warming phenomenon, which seems gradual and persistent. Dynamic Linear Models (DLMs) appear more suitable in this context because they allow the latent temperature component to evolve continuously over time rather than through discrete jumps.
+
+We now consider two DLMs for the deseasonalized series.
+
+## Random Walk plus Noise (RW)
+
+\[
+Y_t = \mu_t + \varepsilon_t, \qquad \varepsilon_t \sim N(0,\sigma^2)
+\]
+
+\[
+\mu_t = \mu_{t-1} + \eta_t, \qquad \eta_t \sim N(0,\tau^2)
+\]
+
+## Locally Linear Trend (LLT)
+
+\[
+Y_t = \mu_t + \varepsilon_t, \qquad \varepsilon_t \sim N(0,\sigma^2)
+\]
+
+\[
+\mu_t = \mu_{t-1} + \beta_{t-1} + \eta_t, \qquad \eta_t \sim N(0,\tau^2)
+\]
+
+\[
+\beta_t = \beta_{t-1} + \zeta_t, \qquad \zeta_t \sim N(0,\gamma^2)
+\]
+
+While the RW model allows the latent level to evolve gradually over time, the LLT extends it by also allowing the slope to evolve stochastically, thus making the model flexible enough to capture possible accelerations or decelerations in warming.
+
+## DLM Estimation
+
+```{r dlm-estimation}
+y <- as.numeric(gistemp_deseas)
+
+build_rw <- function(param) {
+  dlmModPoly(
+    order = 1,
+    dV = param[1],
+    dW = param[2],
+    m0 = y[1]
+  )
+}
+
+build_llt <- function(param) {
+  dlmModPoly(
+    order = 2,
+    dV = param[1],
+    dW = c(param[2], param[3]),
+    m0 = c(y[1], 0)
+  )
+}
+
+rw_struct <- StructTS(gistemp_deseas, type = "level")
+llt_struct <- StructTS(gistemp_deseas, type = "trend")
+
+rw_mle <- dlmMLE(
+  y = y,
+  parm = c(0.01, 0.01),
+  build = build_rw,
+  lower = c(1e-6, 0),
+  hessian = TRUE
+)
+
+rw_cov <- solve(rw_mle$hessian)
+rw_se <- sqrt(diag(rw_cov))
+rw_mod <- build_rw(rw_mle$par)
+
+llt_start <- c(
+  llt_struct$coef["epsilon"],
+  llt_struct$coef["level"],
+  llt_struct$coef["slope"]
+)
+
+llt_mle <- dlmMLE(
+  y = y,
+  parm = llt_start,
+  build = build_llt,
+  lower = c(1e-6, 0, 0),
+  hessian = TRUE
+)
+
+llt_se <- rep(NA_real_, 3)
+invH <- try(solve(llt_mle$hessian), silent = TRUE)
+if (!inherits(invH, "try-error")) {
+  llt_se <- sqrt(diag(invH))
+}
+
+llt_mod <- build_llt(llt_mle$par)
+
+rw_table <- tibble(
+  Parameter = c("Observation variance", "State variance"),
+  Estimate = rw_mle$par,
+  `Std. Error` = rw_se
+)
+
+llt_table <- tibble(
+  Parameter = c("Observation variance", "Level variance", "Slope variance"),
+  Estimate = llt_mle$par,
+  `Std. Error` = llt_se
+)
+
+##Tabelle
+
+kable(
+  rw_table,
+  digits = 6,
+  caption = "Maximum-likelihood estimates for the Random Walk plus Noise model"
+) %>%
+  kable_styling(full_width = FALSE, position = "center")
+
+kable(
+  llt_table,
+  digits = 6,
+  caption = "Maximum-likelihood estimates for the Locally Linear Trend model"
+) %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+For the RW model, the optimization problem is low-dimensional and numerically stable. Hence, simple positive starting values for the variance parameters are sufficient. Final estimates are robust and the optimization converges properly. The observation variance captures short-run fluctuations around the latent temperature level, while the positive state variance indicates that the latent level is allowed to drift gradually over time. The corresponding asymptotic standard errors are moderate relative to the estimates, suggesting that the RW parameters are reasonably well identified.
+
+For the LLT model, the optimization is initialized using local-trend estimates from a benchmark structural time series model. This aims to provide reliable starting values and improve numerical stability. The numerical optimization tends to place the slope variance at the boundary, essentially equal to zero. This suggests that the data provide little support for an additional stochastic slope component beyond a smoothly evolving latent level. Hence, while the LLT is conceptually richer, its extra flexibility is only weakly supported empirically in this application.
+
+## Filtering and smoothing
+
+```{r filtering-smoothing}
+rw_filt <- dlmFilter(y, rw_mod)
+rw_smooth <- dlmSmooth(rw_filt)
+
+llt_filt <- dlmFilter(y, llt_mod)
+llt_smooth <- dlmSmooth(llt_filt)
+
+rw_filter_mean <- drop(rw_filt$m[-1])
+llt_filter_mean <- drop(llt_filt$m[-1, 1])
+
+rw_filter_var <- dlmSvd2var(rw_filt$U.C, rw_filt$D.C)
+rw_smooth_var <- dlmSvd2var(rw_smooth$U.S, rw_smooth$D.S)
+
+llt_filter_var <- dlmSvd2var(llt_filt$U.C, llt_filt$D.C)
+llt_smooth_var <- dlmSvd2var(llt_smooth$U.S, llt_smooth$D.S)
+
+rw_filter_sd <- sqrt(sapply(rw_filter_var[-1], function(x) x[1,1]))
+llt_filter_sd <- sqrt(sapply(llt_filter_var[-1], function(x) x[1,1]))
+
+n_obs <- length(y)
+
+rw_smooth_mean <- tail(drop(rw_smooth$s), n_obs)
+llt_smooth_mean <- tail(drop(llt_smooth$s[, 1]), n_obs)
+
+rw_smooth_sd <- tail(sqrt(sapply(rw_smooth_var, function(x) x[1,1])), n_obs)
+llt_smooth_sd <- tail(sqrt(sapply(llt_smooth_var, function(x) x[1,1])), n_obs)
+
+fs_df <- tibble(
+  date = dates,
+  observed = y,
+  rw_filter = rw_filter_mean,
+  rw_filter_lo = rw_filter_mean - 1.96 * rw_filter_sd,
+  rw_filter_hi = rw_filter_mean + 1.96 * rw_filter_sd,
+  rw_smooth = rw_smooth_mean,
+  rw_smooth_lo = rw_smooth_mean - 1.96 * rw_smooth_sd,
+  rw_smooth_hi = rw_smooth_mean + 1.96 * rw_smooth_sd,
+  llt_filter = llt_filter_mean,
+  llt_filter_lo = llt_filter_mean - 1.96 * llt_filter_sd,
+  llt_filter_hi = llt_filter_mean + 1.96 * llt_filter_sd,
+  llt_smooth = llt_smooth_mean,
+  llt_smooth_lo = llt_smooth_mean - 1.96 * llt_smooth_sd,
+  llt_smooth_hi = llt_smooth_mean + 1.96 * llt_smooth_sd
+)
+```
+
+```{r rw-filter-plot, fig.cap="RW model: filtered latent level with 95\\% interval."}
+ggplot(fs_df, aes(x = date)) +
+  geom_line(aes(y = observed), color = "grey70", linewidth = 0.25) +
+  geom_ribbon(
+    aes(ymin = rw_filter_lo, ymax = rw_filter_hi),
+    fill = "#4C78A8", alpha = 0.35
+  ) +
+  geom_line(aes(y = rw_filter), color = "#1F4E79", linewidth = 0.55) +
+  labs(
+    title = "RW model – Kalman filter",
+    x = "Time",
+    y = "Temperature anomaly"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.title = element_text(face = "bold")
+  )
+```
+
+```{r rw-smoother-plot, fig.cap="RW model: smoothed latent level with 95\\% interval."}
+ggplot(fs_df, aes(x = date)) +
+  geom_line(aes(y = observed), color = "grey70", linewidth = 0.25) +
+  geom_ribbon(
+    aes(ymin = rw_smooth_lo, ymax = rw_smooth_hi),
+    fill = "#59A14F", alpha = 0.35
+  ) +
+  geom_line(aes(y = rw_smooth), color = "#2E6B2E", linewidth = 0.55) +
+  labs(
+    title = "RW model – Kalman smoother",
+    x = "Time",
+    y = "Temperature anomaly"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.title = element_text(face = "bold")
+  )
+```
+
+```{r llt-filter-plot, fig.cap="LLT model: filtered latent level with 95\\% interval."}
+ggplot(fs_df, aes(x = date)) +
+  geom_line(aes(y = observed), color = "grey70", linewidth = 0.25) +
+  geom_ribbon(
+    aes(ymin = llt_filter_lo, ymax = llt_filter_hi),
+    fill = "#E15759", alpha = 0.35
+  ) +
+  geom_line(aes(y = llt_filter), color = "#A12A2C", linewidth = 0.55) +
+  labs(
+    title = "LLT model – Kalman filter",
+    x = "Time",
+    y = "Temperature anomaly"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.title = element_text(face = "bold")
+  )
+```
+
+```{r llt-smoother-plot, fig.cap="LLT model: smoothed latent level with 95\\% interval."}
+ggplot(fs_df, aes(x = date)) +
+  geom_line(aes(y = observed), color = "grey70", linewidth = 0.25) +
+  geom_ribbon(
+    aes(ymin = llt_smooth_lo, ymax = llt_smooth_hi),
+    fill = "#B07AA1", alpha = 0.35
+  ) +
+  geom_line(aes(y = llt_smooth), color = "#6F4E7C", linewidth = 0.55) +
+  labs(
+    title = "LLT model – Kalman smoother",
+    x = "Time",
+    y = "Temperature anomaly"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.title = element_text(face = "bold")
+  )
+```
+
+The Kalman filter estimates the latent level using information available only up to each period. The Kalman smoother instead estimates the latent level retrospectively, using the whole sample. Here, the filtered and smoothed paths seem very similar because the underlying signal is persistent. Hence, the main contribution of smoothing is to produce slightly more precise estimates. The RW and LLT paths are also nearly indistinguishable, which is consistent with the estimation results: since the slope variance in the LLT model is effectively zero, the LLT collapses toward a specification very close to the RW model.
+
+## Forecasting, model checking and predictive performance
+
+We split the sample into a training and a test set which consists of the last twenty years of observations. The variance parameters are estimated on the training sample, and then recursive one-step-ahead forecasts are computed on the test set.
+
+```{r forecasting}
+# -----------------------------
+# Train-test split
+# -----------------------------
+n_test <- 20 * 12
+n_total <- length(y)
+
+train_y <- y[1:(n_total - n_test)]
+test_y  <- y[(n_total - n_test + 1):n_total]
+test_dates <- dates[(n_total - n_test + 1):n_total]
+
+# -----------------------------
+# Re-estimate on training sample
+# -----------------------------
+build_rw_sample <- function(param, yy) {
+  dlmModPoly(order = 1, dV = param[1], dW = param[2], m0 = yy[1])
+}
+
+build_llt_sample <- function(param, yy) {
+  dlmModPoly(order = 2, dV = param[1], dW = c(param[2], param[3]), m0 = c(yy[1], 0))
+}
+
+rw_mle_train <- dlmMLE(
+  y = train_y,
+  parm = rw_mle$par,
+  build = function(par) build_rw_sample(par, train_y),
+  lower = c(1e-6, 0),
+  hessian = TRUE
+)
+
+llt_mle_train <- dlmMLE(
+  y = train_y,
+  parm = pmax(llt_mle$par, c(1e-6, 0, 0)),
+  build = function(par) build_llt_sample(par, train_y),
+  lower = c(1e-6, 0, 0),
+  hessian = TRUE
+)
+
+# -----------------------------
+# Recursive one-step-ahead forecasts
+# -----------------------------
+rw_forecasts  <- numeric(n_test)
+llt_forecasts <- numeric(n_test)
+
+for (i in 1:n_test) {
+  current_y <- y[1:(length(train_y) + i - 1)]
+  
+  rw_mod_i <- build_rw_sample(rw_mle_train$par, current_y)
+  llt_mod_i <- build_llt_sample(llt_mle_train$par, current_y)
+  
+  rw_filt_i <- dlmFilter(current_y, rw_mod_i)
+  llt_filt_i <- dlmFilter(current_y, llt_mod_i)
+  
+  rw_forecasts[i]  <- as.numeric(dlmForecast(rw_filt_i, nAhead = 1)$f)
+  llt_forecasts[i] <- as.numeric(dlmForecast(llt_filt_i, nAhead = 1)$f)
+}
+
+forecast_df <- tibble(
+  date = test_dates,
+  observed = test_y,
+  rw_forecast = rw_forecasts,
+  llt_forecast = llt_forecasts,
+  rw_error = observed - rw_forecast,
+  llt_error = observed - llt_forecast
+)
+
+rmse <- function(e) sqrt(mean(e^2, na.rm = TRUE))
+mae  <- function(e) mean(abs(e), na.rm = TRUE)
+
+perf_table <- tibble(
+  Model = c("Random Walk plus Noise", "Locally Linear Trend"),
+  RMSE = c(rmse(forecast_df$rw_error), rmse(forecast_df$llt_error)),
+  MAE  = c(mae(forecast_df$rw_error), mae(forecast_df$llt_error))
+)
+```
+
+```{r forecast-plot, fig.cap="Recursive one-step-ahead forecasts on the test set."}
+ggplot(forecast_df, aes(x = date)) +
+  geom_line(aes(y = observed, color = "Observed"), linewidth = 0.35) +
+  geom_line(aes(y = rw_forecast, color = "RW forecast"), linewidth = 0.45) +
+  geom_line(aes(y = llt_forecast, color = "LLT forecast"), linewidth = 0.45) +
+  scale_color_manual(values = c(
+    "Observed" = "black",
+    "RW forecast" = "#3366CC",
+    "LLT forecast" = "#CC3333"
+  )) +
+  labs(
+    title = "Recursive one-step-ahead forecast comparison",
+    x = "Time",
+    y = "Deseasonalized anomaly"
+  )
+```
+
+```{r perf-table}
+kable(
+  perf_table,
+  digits = 6,
+  caption = "Predictive performance on the test set"
+) %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+```{r diagnostics, fig.cap="Diagnostics based on recursive one-step-ahead forecast errors."}
+p_acf_rw <- ggAcf(forecast_df$rw_error, lag.max = 24) +
+  labs(title = "ACF of RW forecast errors")
+
+p_qq_rw <- ggplot(data.frame(sample = forecast_df$rw_error), aes(sample = sample)) +
+  stat_qq(size = 1) +
+  stat_qq_line(linewidth = 0.4) +
+  labs(title = "QQ plot of RW forecast errors",
+       x = "Theoretical quantiles",
+       y = "Sample quantiles")
+
+p_acf_llt <- ggAcf(forecast_df$llt_error, lag.max = 24) +
+  labs(title = "ACF of LLT forecast errors")
+
+p_qq_llt <- ggplot(data.frame(sample = forecast_df$llt_error), aes(sample = sample)) +
+  stat_qq(size = 1) +
+  stat_qq_line(linewidth = 0.4) +
+  labs(title = "QQ plot of LLT forecast errors",
+       x = "Theoretical quantiles",
+       y = "Sample quantiles")
+
+grid.arrange(p_acf_rw, p_qq_rw, p_acf_llt, p_qq_llt, ncol = 2)
+```
+
+The recursive one-step-ahead forecasting confirms the findings of the estimation step. Both the RW and LLT models track the test observations closely and deliver very similar forecast paths, to the point that the RW line is basically hidden beneath the LLT line in the forecast plot. This overlap reflects the fact that the estimated slope variance in the LLT model is zero, so that the LLT collapses towards the RW model. Predictive performance, as measured by RMSE and MAE, is quite the same across the two models, with only negligible differences. The diagnostic plots suggest that the Gaussian assumption is broadly reasonable, although not exact, while the ACF of forecast errors indicates that limited but non-negligible residual autocorrelation remains. Overall, both models capture the signal well, but the simpler RW model appears preferable based on parsimony and interpretability.
+
+In conclusion, DLM analysis supports a persistent representation of global warming. The RW model provides a stable benchmark: its variance estimates are statistically well identified, and the filtered and smoothed latent levels closely track the long-run evolution of the series. The LLT model is conceptually richer because it allows for a stochastic slope, but the estimated slope variance is actually zero, indicating that the data do not provide clear evidence for a time-varying stochastic slope beyond a gradually evolving latent level. Hence, in this application, the RW specification appears to capture the main dynamics adequately, while the LLT mainly confirms that additional trend flexibility is not strongly supported by the data.
+
+# Extension: a seasonal DLM
+
+As an extension, we also estimate a seasonal DLM on the full series. The purpose is to assess whether explicitly modeling seasonality inside the state-space specification actually improves the fit.
+
+The model is:
+
+\[
+Y_t = \mu_t + s_t + \varepsilon_t, \qquad \varepsilon_t \sim N(0,\sigma^2)
+\]
+
+\[
+\mu_t = \mu_{t-1} + \eta_t, \qquad \eta_t \sim N(0,\tau^2)
+\]
+
+where \(s_t\) denotes the monthly seasonal component and is modeled as a stochastic seasonal state with period 12.
+
+```{r seasonal-dlm}
+y_full <- as.numeric(gistemp_ts)
+
+build_seasonal <- function(param) {
+  dlmModPoly(order = 1, dV = param[1], dW = param[2]) +
+    dlmModSeas(
+      frequency = 12,
+      dV = 0,
+      dW = c(rep(0, 10), param[3])
+    )
+}
+
+seasonal_mle <- dlmMLE(
+  y = y_full,
+  parm = c(0.01, 0.01, 0.001),
+  build = build_seasonal,
+  lower = c(1e-6, 0, 0),
+  hessian = TRUE
+)
+
+seasonal_mod <- build_seasonal(seasonal_mle$par)
+
+seasonal_filt <- dlmFilter(y_full, seasonal_mod)
+seasonal_smooth <- dlmSmooth(seasonal_filt)
+
+n_full <- length(y_full)
+
+# Smoothed states
+seasonal_states <- seasonal_smooth$s
+seasonal_states <- seasonal_states[(nrow(seasonal_states) - n_full + 1):nrow(seasonal_states), , drop = FALSE]
+
+# Level = first state
+seasonal_level <- seasonal_states[, 1]
+
+# Smoothed fitted signal = F %*% state
+F_mat <- seasonal_mod$FF
+seasonal_fitted <- as.numeric(seasonal_states %*% t(F_mat))
+
+# Standard errors
+seasonal_se <- rep(NA_real_, 3)
+invH_seasonal <- try(solve(seasonal_mle$hessian), silent = TRUE)
+if (!inherits(invH_seasonal, "try-error")) {
+  seasonal_se <- sqrt(diag(invH_seasonal))
+}
+
+seasonal_df <- tibble(
+  date = dates,
+  observed = y_full,
+  smoothed_level = seasonal_level,
+  smoothed_fitted = seasonal_fitted
+)
+
+seasonal_table <- tibble(
+  Parameter = c("Observation variance", "Level variance", "Seasonal variance"),
+  Estimate = seasonal_mle$par,
+  `Std. Error` = seasonal_se
+)
+```
+
+```{r seasonal-table}
+kable(
+  seasonal_table,
+  digits = 6,
+  caption = "Maximum-likelihood estimates for the seasonal DLM"
+) %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+```{r seasonal-plot, fig.cap="Seasonal DLM: smoothed latent level and fitted signal on the full monthly series."}
+ggplot(seasonal_df, aes(x = date)) +
+  geom_line(aes(y = observed, color = "Observed"), linewidth = 0.25, alpha = 0.7) +
+  geom_line(aes(y = smoothed_level, color = "Smoothed level"), linewidth = 0.55) +
+  geom_line(aes(y = smoothed_fitted, color = "Smoothed fitted signal"), linewidth = 0.5, linetype = "dashed") +
+  scale_color_manual(values = c(
+    "Observed" = "grey40",
+    "Smoothed level" = "#CC3333",
+    "Smoothed fitted signal" = "#1F4E79"
+  )) +
+  labs(
+    title = "Seasonal DLM – latent level and fitted signal",
+    x = "Time",
+    y = "Temperature anomaly"
+  )
+```
+
+As an extension and robustness check, we estimated a seasonal DLM on the full time series to verify whether explicitly modelling seasonality changes the conclusions obtained from the simpler DLMs fitted to the deseasonalized data. The results show that it does not: the estimated observation variance and level variance are almost identical to those of the non-seasonal RW, while the seasonal variance is estimated as essentially equal to zero, with a very small associated asymptotic standard error. This indicates that the data do not support a stochastic seasonal component beyond the small and stable monthly pattern already observed in the decomposition. In fact, in the graph the smoothed latent level and the smoothed fitted signal are nearly indistinguishable, confirming that the seasonal contribution does not add much to the fit once the long-run level is accounted for. Hence, the seasonal DLM is useful as a robustness check and is coherent with the decomposition, but it does not change our main conclusion: the GISTEMP series shows a gradual and persistent upward evolution of the latent temperature anomalies' level.
